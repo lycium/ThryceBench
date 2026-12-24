@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Stage 3 (Post): build entry, benchmark 720p/4K, save PNG thumbnails & lossless 720p24 x264 video."""
+"""Stage 3 (Post): build entry, benchmark 720p/4K, save 8 PNG thumbnails & <50MB x264rgb video."""
 from __future__ import annotations
-import argparse, datetime, json, os, platform, re, shutil, subprocess, sys, tempfile, time
+import argparse, datetime, json, math, os, platform, re, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
+from prepare import stage_imgui
 
 SRC_EXTS = {".c",".cc",".cpp",".cxx",".h",".hh",".hpp",".hxx",".glsl",".comp",".vert",".frag",".hlsl",".slang"}
-SKIP_DIRS = {"build","preview",".git","_deps","__pycache__"}
+SKIP_DIRS = {"build","preview","imgui",".git","_deps","__pycache__"}
 
 def run(cmd: list[str], cwd: Path | None = None, timeout: int = 300) -> tuple[int, str, str, float]:
     t0 = time.perf_counter()
@@ -42,42 +43,97 @@ def parse_ms(txt: str) -> float | None:
     ms = re.findall(r"([0-9]+(?:\.[0-9]+)?)\s*ms", txt)
     return round(float(ms[-1]), 2) if ms else None
 
-def encode_x264(fdir: Path, out: Path, fps: int) -> tuple[bool, str]:
+def encode_x264(fdir: Path, out: Path, fps: int, max_mb: float = 50.0, preset: str = "veryslow") -> tuple[bool, str]:
     pngs = sorted(fdir.glob("*.png"))
     if not shutil.which("ffmpeg") or not pngs: return False, "ffmpeg or frames missing"
     enc = run(["ffmpeg", "-hide_banner", "-encoders"], timeout=15)[1]
-    v = ["-c:v","libx264rgb","-crf","0","-preset","slow","-pix_fmt","rgb24"] if "libx264rgb" in enc else (["-c:v","libx264","-crf","0","-preset","slow","-pix_fmt","yuv444p"] if "libx264" in enc else [])
-    if not v: return False, "ffmpeg lacks libx264"
+    codec, pix = ("libx264rgb", "rgb24") if "libx264rgb" in enc else (("libx264", "yuv444p") if "libx264" in enc else ("", ""))
+    if not codec: return False, "ffmpeg lacks libx264"
     inp = ["-framerate", str(fps), "-i", str(fdir/"%04d.png")] if (fdir/"0000.png").exists() else ["-framerate", str(fps), "-pattern_type", "glob", "-i", str(fdir/"*.png")]
-    rc, _, err, _ = run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *inp, *v, "-movflags", "+faststart", str(out)])
-    if rc != 0 or not out.exists(): return False, err.strip() or f"rc={rc}"
-    return True, f"{v[1]} crf=0 {v[7]} ({len(pngs)}f @ {fps}fps, {out.stat().st_size/(1024*1024):.2f} MB)"
+    max_bytes = int(max_mb * 1_000_000)
+
+    def enc_at(crf: float, tag: str) -> tuple[bool, Path, int, float | None, str]:
+        dst = fdir / f"_enc_{tag}.mp4"
+        cs = "0" if crf == 0 else f"{crf:.2f}".rstrip("0").rstrip(".")
+        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "info", *inp, "-c:v", codec, "-crf", cs, "-preset", preset,
+               "-pix_fmt", pix, *(["-x264-params", "psnr=1"] if crf > 0 else []), "-movflags", "+faststart", str(dst)]
+        rc, _, err, _ = run(cmd, cwd=fdir, timeout=600)
+        if rc != 0 or not dst.exists(): return False, dst, 0, None, (err.strip().splitlines() or [f"rc={rc}"])[-1]
+        pm = re.search(r"PSNR Mean .*? Global:([0-9.]+)", err)
+        return True, dst, dst.stat().st_size, (float(pm.group(1)) if pm else None), ""
+
+    ok, c0, sz0, _, err = enc_at(0.0, "0")
+    if not ok: return False, err
+    if sz0 < max_bytes:
+        shutil.move(str(c0), str(out))
+        return True, f"{codec} crf=0 lossless preset={preset} {pix} ({len(pngs)}f @ {fps}fps, {sz0/1e6:.2f} MB / {sz0/(1024*1024):.2f} MiB)"
+    c0.unlink(missing_ok=True)
+
+    lo_crf, lo_sz, aim = 0.0, sz0, 0.99 * max_bytes
+    hi_crf = hi_sz = best_psnr = None
+    best_p: Path | None = None
+    crf = round(min(40.0, max(1.0, 8.5 * math.log2(sz0 / aim))), 2)
+
+    for i in range(7):
+        ok, cand, sz, psnr, err = enc_at(crf, str(i + 1))
+        if not ok: return False, err
+        if sz < max_bytes:
+            if hi_crf is None or sz > hi_sz:
+                if best_p: best_p.unlink(missing_ok=True)
+                hi_crf, hi_sz, best_p, best_psnr = crf, sz, cand, psnr
+            else: cand.unlink(missing_ok=True)
+            if sz >= 0.98 * max_bytes or (hi_crf - lo_crf) <= 0.06: break
+        else:
+            cand.unlink(missing_ok=True); lo_crf, lo_sz = crf, sz
+        if hi_crf is None:
+            r = math.log2(max(1.02, sz0 / lo_sz))
+            crf = min(51.0, max(lo_crf + 1.0, round(lo_crf * math.log2(sz0 / aim) / r, 2) if r > 0.05 else lo_crf + 4.0))
+        else:
+            t = min(0.85, max(0.15, math.log(lo_sz / aim) / max(1e-6, math.log(lo_sz / max(1, hi_sz)))))
+            nxt = round(lo_crf + t * (hi_crf - lo_crf), 2)
+            crf = nxt if lo_crf < nxt < hi_crf else round(0.5 * (lo_crf + hi_crf), 2)
+            if crf in (lo_crf, hi_crf): break
+
+    if best_p is None:
+        ok, best_p, hi_sz, best_psnr, err = enc_at(min(51.0, lo_crf + 8.0), "fb")
+        hi_crf = min(51.0, lo_crf + 8.0)
+        if not ok or hi_sz >= max_bytes: return False, err or f"exceeded {max_mb} MB"
+
+    shutil.move(str(best_p), str(out))
+    ps = f", PSNR {best_psnr:.2f} dB" if best_psnr else ""
+    return True, f"{codec} crf={hi_crf:g} preset={preset} {pix} ({len(pngs)}f @ {fps}fps, {hi_sz/1e6:.2f} MB / {hi_sz/(1024*1024):.2f} MiB{ps})"
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Stage 3 (Post): build, benchmark 720p/4K, save PNG thumbnails & lossless 720p24 x264 video.")
+    ap = argparse.ArgumentParser(description="Stage 3 (Post): build, benchmark 720p/4K, save 8 PNG thumbs & <50MB x264rgb video.")
     ap.add_argument("entry_dir", type=Path)
     ap.add_argument("--target", choices=("cpu", "gpu"))
     ap.add_argument("--bin", type=Path)
-    ap.add_argument("--presets", default="0,1,2")
+    ap.add_argument("--presets", default="0,1,2,3,4,5,6,7")
     ap.add_argument("--thumb-width", type=int, default=640)
     ap.add_argument("--thumb-height", type=int, default=360)
     ap.add_argument("--width", type=int, default=1280)
     ap.add_argument("--height", type=int, default=720)
     ap.add_argument("--fps", type=int, default=24)
     ap.add_argument("--duration", type=float, default=5.0)
+    ap.add_argument("--max-video-mb", type=float, default=50.0)
+    ap.add_argument("--video-preset", default="veryslow")
     ap.add_argument("--skip-4k", action="store_true")
     ap.add_argument("--skip-video", action="store_true")
     a = ap.parse_args()
 
     d = a.entry_dir.resolve()
-    if not (d / "CMakeLists.txt").exists(): sys.exit(f"No CMakeLists.txt in {d}")
+    cm = d / "CMakeLists.txt"
+    if not cm.exists(): sys.exit(f"No CMakeLists.txt in {d}")
+    shutil.rmtree(d / ".git", ignore_errors=True)
+    if "FetchContent" not in cm.read_text(errors="ignore") and not (d / "imgui" / "imgui.h").exists():
+        stage_imgui(d)
     target = a.target or ("gpu" if d.name.lower() == "gpu" else "cpu")
     name = d.parent.name if d.name.lower() in ("cpu", "gpu") else d.name
     bdir, pdir = d / "build", d / "preview"; pdir.mkdir(parents=True, exist_ok=True)
 
     files, loc = count_src(d)
     gen = ["-G", "Ninja"] if shutil.which("ninja") else []
-    rc, oc, ec, cfg_ms = run(["cmake", "-B", str(bdir), "-S", str(d), "-DCMAKE_BUILD_TYPE=Release", *gen], timeout=180)
+    rc, oc, ec, _ = run(["cmake", "-B", str(bdir), "-S", str(d), "-DCMAKE_BUILD_TYPE=Release", *gen], timeout=180)
     if rc != 0: sys.exit(f"CMake configure failed:\n{oc}\n{ec}")
     rc, ob, eb, bld_ms = run(["cmake", "--build", str(bdir), "-j", str(os.cpu_count() or 4)], timeout=600)
     if rc != 0: sys.exit(f"Build failed:\n{ob}\n{eb}")
@@ -121,7 +177,7 @@ def main() -> int:
             fdir = Path(td)
             rc_v, _, wv = render(["--preset", "0", "--width", str(a.width), "--height", str(a.height), "--frames", str(nf), "--fps", str(a.fps), "--out", str(fdir)], 600)
             if rc_v == 0 and any(fdir.glob("*.png")):
-                ok, det = encode_x264(fdir, mp4, a.fps)
+                ok, det = encode_x264(fdir, mp4, a.fps, a.max_video_mb, a.video_preset)
                 vid = {"created": ok, "path": str(mp4.relative_to(d)) if ok else None, "frames": nf, "fps": a.fps, "render_s": round(wv/1000, 2), "detail": det}
             else: vid = {"created": False, "detail": f"--frames failed (rc={rc_v})"}
             print(f"[post] video: {vid['detail']}")
