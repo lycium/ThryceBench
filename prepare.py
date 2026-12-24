@@ -10,7 +10,8 @@ IMGUI_ROOT = ("imconfig.h","imgui.h","imgui_internal.h","imstb_rectpack.h","imst
               "imgui.cpp","imgui_demo.cpp","imgui_draw.cpp","imgui_tables.cpp","imgui_widgets.cpp","LICENSE.txt")
 IMGUI_BACKENDS = ("imgui_impl_glfw.","imgui_impl_opengl2.","imgui_impl_opengl3","imgui_impl_vulkan.","imgui_impl_win32.","imgui_impl_osx.","imgui_impl_metal.")
 HIST_DIRS = (".claude/projects",".claude/file-history",".claude/todos",".claude/shell-snapshots",
-             ".gemini/antigravity-cli/brain",".gemini/antigravity-cli/logs",".gemini/tmp",".codex/sessions",".codex/log")
+             ".gemini/antigravity-cli/brain",".gemini/antigravity-cli/logs",".gemini/tmp",".codex/sessions",".codex/log",
+             ".pi/agent/sessions")
 
 PKGS = {
     "arch":   {"cxx":"base-devel","cmake":"cmake","ninja":"ninja","git":"git","zlib":"zlib","glfw":"glfw","ffmpeg":"ffmpeg","bwrap":"bubblewrap","opengl":"libglvnd","glm":"glm","vulkan":"vulkan-headers vulkan-icd-loader","glslc":"shaderc","vktools":"vulkan-tools","val":"vulkan-validation-layers"},
@@ -184,7 +185,7 @@ def launch_sandbox(edir: Path, cmd: list[str], use_wsb: bool = False) -> int:
         for dev in ["/dev/dri", "/dev/kfd", *map(str, Path("/dev").glob("nvidia*"))]:
             if Path(dev).exists(): bw += ["--dev-bind", dev, dev]
         for m in masked: bw += ["--tmpfs", str(m)]
-        for d in (".claude", ".gemini", ".codex", ".config", ".cache"):
+        for d in (".claude", ".gemini", ".codex", ".config", ".cache", ".pi/agent"):
             if (home / d).is_dir(): bw += ["--bind", str(home / d), str(home / d)]
         for h in HIST_DIRS:
             if (home / h).is_dir(): bw += ["--tmpfs", str(home / h)]
