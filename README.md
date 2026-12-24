@@ -1,6 +1,6 @@
 # ThryceBench
 
-A minimal AI benchmark for building **Thryce** — a compact, real-time 1990s Bryce-inspired procedural scene editor and classic Whitted ray tracer with **16-bit RGB565 blue-noise error-diffusion dithering**, minimal dependencies, and `-O3 -march=native -ffast-math`.
+A minimal AI benchmark for building **Thryce** — a compact, real-time 1990s Bryce-inspired procedural scene editor and classic Whitted ray tracer with **16-bit RGB565 error-diffusion dithering**, minimal dependencies, and `-O3 -march=native -ffast-math`.
 
 - **Core target:** Pure **CPU** (portable C++20, multi-core + SIMD, zero Vulkan dependencies).
 - **Optional target:** **GPU** (Vulkan 1.3 hardware ray tracing).
