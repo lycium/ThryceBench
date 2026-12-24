@@ -1,0 +1,44 @@
+#version 460
+// RGB565 error diffusion, exact Floyd-Steinberg with blue-noise thresholds, bit-parallel with the CPU entry.
+// With u = x + 2y every dependency has a smaller u, so 64 rows advance in lock-step (one barrier per column).
+// 64x64 skewed blocks run in wavefront dispatches along U + J.
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 8, r32ui) uniform readonly uimage2D image;
+layout(set = 0, binding = 11, r16ui) uniform writeonly uimage2D result;
+layout(set = 0, binding = 12, scalar) readonly buffer NoiseB { float noise[]; };
+layout(set = 0, binding = 13, scalar) buffer CarryB { vec3 carry[]; };  // last three errors of every row
+layout(set = 0, binding = 14, scalar) buffer LineB { vec3 line[]; };    // errors of each block's bottom row
+layout(push_constant) uniform Push { int diagonal, firstRow; };
+shared vec3 latest[2][64];
+const int B = 64;
+void main() {
+  const int J = firstRow + int(gl_WorkGroupID.x), U = diagonal - J, k = int(gl_LocalInvocationID.x), y = J * B + k, pitch = f.width + 4;
+  const vec3 levels = vec3(31, 63, 31);
+  vec3 e1 = carry[y * 3], e2 = carry[y * 3 + 1], e3 = carry[y * 3 + 2], a1 = vec3(0), a2 = vec3(0), a3 = vec3(0);
+  if (U == 0) e1 = e2 = e3 = vec3(0);
+  latest[1][k] = e1;
+  if (k > 0 && U > 0) { a2 = carry[y * 3 - 2]; a3 = carry[y * 3 - 1]; }
+  memoryBarrierBuffer();
+  barrier();
+  for (int c = 0; c < B; ++c) {
+    const int x = U * B + c - 2 * y;
+    const bool inside = x >= 0 && x < f.width && y < f.height;
+    if (k > 0) a1 = latest[c + 1 & 1][k - 1];
+    else if (inside) { const int row = J * pitch + x; a1 = line[row + 2]; a2 = line[row + 1]; a3 = line[row]; }
+    vec3 e = vec3(0);
+    if (inside) {
+      const vec3 v = unpackRgb(imageLoad(image, ivec2(x, y)).r) * levels + (e1 * 7. + a1 * 3. + a2 * 5. + a3) * (1. / 16.);
+      const vec3 n = vec3(noise[(y & 63) * 64 + (x & 63)], noise[(y + 23 & 63) * 64 + (x + 37 & 63)], noise[(y + 46 & 63) * 64 + (x + 74 & 63)]);
+      const vec3 q = clamp(trunc(v + .5 + .55 * n), vec3(0), levels);
+      e = clamp(v - q, -1., 1.);
+      const uvec3 o = uvec3(q);
+      imageStore(result, ivec2(x, y), uvec4(o.x << 11 | o.y << 5 | o.z));
+      if (k == B - 1) line[(J + 1) * pitch + x + 1] = e;
+    }
+    latest[c & 1][k] = e;
+    a3 = a2; a2 = a1; e3 = e2; e2 = e1; e1 = e;
+    barrier();
+  }
+  carry[y * 3] = e1; carry[y * 3 + 1] = e2; carry[y * 3 + 2] = e3;
+}

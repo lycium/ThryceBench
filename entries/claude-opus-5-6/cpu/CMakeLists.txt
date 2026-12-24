@@ -1,0 +1,26 @@
+cmake_minimum_required(VERSION 3.24)
+project(thryce_cpu LANGUAGES CXX)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_CXX_FLAGS_RELEASE "-O3 -march=native -ffast-math")
+
+find_package(ZLIB REQUIRED)
+find_package(OpenGL REQUIRED)
+find_package(glfw3 REQUIRED)
+find_package(Threads REQUIRED)
+
+include(FetchContent)
+FetchContent_Declare(imgui URL https://github.com/ocornut/imgui/archive/refs/tags/v1.92.9b.tar.gz DOWNLOAD_EXTRACT_TIMESTAMP OFF)
+FetchContent_MakeAvailable(imgui)
+add_library(imgui STATIC ${imgui_SOURCE_DIR}/imgui.cpp ${imgui_SOURCE_DIR}/imgui_draw.cpp ${imgui_SOURCE_DIR}/imgui_tables.cpp ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+  ${imgui_SOURCE_DIR}/backends/imgui_impl_glfw.cpp ${imgui_SOURCE_DIR}/backends/imgui_impl_opengl2.cpp)
+target_include_directories(imgui SYSTEM PUBLIC ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends)
+target_link_libraries(imgui PUBLIC glfw OpenGL::GL)
+
+add_executable(thryce src/main.cpp src/editor.cpp src/scene.cpp src/render.cpp src/dither.cpp)
+target_compile_options(thryce PRIVATE -Wall -Wextra -Wpedantic -Wno-psabi)
+target_link_libraries(thryce PRIVATE imgui ZLIB::ZLIB Threads::Threads)

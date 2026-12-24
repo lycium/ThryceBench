@@ -1,0 +1,54 @@
+{
+  "entry": "claude-opus-5-6",
+  "target": "cpu",
+  "date": "2026-12-24",
+  "hardware": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S (32T)",
+  "loc": 2375,
+  "files": 16,
+  "warnings": 0,
+  "validation_errors": null,
+  "bench_720p_ms": 22.41,
+  "bench_4k_ms": 144.78,
+  "thumbnails": {
+    "0": {
+      "path": "preview/thumb_0.png",
+      "size_kb": 228.1
+    },
+    "1": {
+      "path": "preview/thumb_1.png",
+      "size_kb": 261.0
+    },
+    "2": {
+      "path": "preview/thumb_2.png",
+      "size_kb": 255.5
+    },
+    "3": {
+      "path": "preview/thumb_3.png",
+      "size_kb": 242.7
+    },
+    "4": {
+      "path": "preview/thumb_4.png",
+      "size_kb": 249.3
+    },
+    "5": {
+      "path": "preview/thumb_5.png",
+      "size_kb": 195.7
+    },
+    "6": {
+      "path": "preview/thumb_6.png",
+      "size_kb": 209.1
+    },
+    "7": {
+      "path": "preview/thumb_7.png",
+      "size_kb": 205.3
+    }
+  },
+  "video": {
+    "created": true,
+    "path": "preview/preview_720p24.mp4",
+    "frames": 120,
+    "fps": 24,
+    "render_s": 3.1,
+    "detail": "libx264 2pass preset=veryslow yuv444p (120f @ 24fps, 49.85 MB / 47.54 MiB)"
+  }
+}

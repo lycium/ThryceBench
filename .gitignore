@@ -2,17 +2,9 @@ __pycache__/
 *.pyc
 .cache/
 build/
+entries/*/*/build/
+entries/*/*/imgui/
+entries/*/*/*.wsb
 x264_2pass.log*
 *.o
 *.spv
-
-# Only track preview images & <50MB MP4s per entry subdirectory
-entries/*
-!entries/*/
-entries/*/*
-!entries/*/*/
-entries/*/*/*
-!entries/*/*/preview/
-entries/*/*/preview/*
-!entries/*/*/preview/*.png
-!entries/*/*/preview/*.mp4

@@ -1,0 +1,321 @@
+#version 460
+// Whitted ray tracer on hardware ray queries: triangle BLAS terrain, procedural AABB CSG solids.
+// MODE 0: one sample per pixel. MODE 1: extra samples for listed edge pixels. MODE 2: progressive accumulation.
+#extension GL_EXT_ray_query : require
+#include "common.glsl"
+#include "noise.glsl"
+#if MODE == 1
+layout(local_size_x = 64) in;
+#else
+layout(local_size_x = 8, local_size_y = 8) in;
+#endif
+layout(set = 0, binding = 7) uniform sampler2D gradientMap;
+layout(set = 0, binding = 8, r32ui) uniform uimage2D image;
+layout(set = 0, binding = 9, rgba32f) uniform image2D accum;
+layout(set = 0, binding = 10, scalar) readonly buffer EdgeB { uint groupsX, groupsY, groupsZ, count, list[]; };
+layout(set = 0, binding = 15) uniform accelerationStructureEXT scene;
+
+const float FAR = 1e6, EPS = 2e-3;
+const int SKY = 0, TERRAIN = 1, GROUND = 2, WATER = 3, OBJECT = 4, MAX_GROUP = 12;
+const uint LAND_MASK = 1u, OBJECT_MASK = 2u;
+
+// --- primitives & CSG ---------------------------------------------------------------------------------
+vec3 toLocal(Prim p, vec4 v) { return vec3(dot(p.r0, v), dot(p.r1, v), dot(p.r2, v)); }
+float nz(float x, float e) { return abs(x) < e ? e : x; }
+void plane(float dist, float den, inout vec2 t) { den = nz(den, 1e-9); const float s = dist / den; if (den > 0.) t.y = min(t.y, s); else t.x = max(t.x, s); }
+void slab(float o, float d, inout vec2 t) { d = nz(d, 1e-9); const float a = (-1. - o) / d, b = (1. - o) / d; t = vec2(max(t.x, min(a, b)), min(t.y, max(a, b))); }
+void quadric(float a, float b, float c, inout vec2 t) {
+  a = nz(a, 1e-9);
+  const float disc = b * b - a * c, r = sqrt(max(disc, 0.));
+  t = disc < 0. ? vec2(FAR, -FAR) : vec2(max(t.x, (-b - r) / a), min(t.y, (-b + r) / a));
+}
+vec2 interval(Prim p, vec3 wo, vec3 wd) {
+  const vec3 o = toLocal(p, vec4(wo, 1)), d = toLocal(p, vec4(wd, 0));
+  vec2 t = vec2(-FAR, FAR);
+  if (p.type == 0) quadric(dot(d, d), dot(o, d), dot(o, o) - 1., t);
+  else if (p.type == 1) { slab(o.x, d.x, t); slab(o.y, d.y, t); slab(o.z, d.z, t); }
+  else if (p.type == 2) { slab(o.y, d.y, t); quadric(dot(d.xz, d.xz), dot(o.xz, d.xz), dot(o.xz, o.xz) - 1., t); }
+  else if (p.type == 3) {
+    slab(o.y, d.y, t);
+    const float h = (1. - o.y) * .5, k = d.y * .5, a = nz(dot(d.xz, d.xz) - k * k, 1e-7), b = dot(o.xz, d.xz) + h * k, c = dot(o.xz, o.xz) - h * h, disc = b * b - a * c;
+    if (disc < 0.) return vec2(FAR, -FAR);
+    const float r0 = (-b - sqrt(disc)) / a, r1 = (-b + sqrt(disc)) / a, lo = min(r0, r1), hi = max(r0, r1);
+    if (a > 0.) t = vec2(max(t.x, lo), min(t.y, hi)); else if (d.y < 0.) t.x = max(t.x, hi); else t.y = min(t.y, lo);
+  } else if (p.type == 4) {
+    plane(1. + o.y, -d.y, t);
+    const float h = (1. - o.y) * .5, k = d.y * .5;
+    plane(h - o.x, d.x + k, t); plane(h + o.x, k - d.x, t); plane(h - o.z, d.z + k, t); plane(h + o.z, k - d.z, t);
+  } else {
+    slab(o.x + o.y + o.z, d.x + d.y + d.z, t); slab(o.x + o.y - o.z, d.x + d.y - d.z, t);
+    slab(o.x - o.y + o.z, d.x - d.y + d.z, t); slab(o.y + o.z - o.x, d.y + d.z - d.x, t);
+  }
+  return t;
+}
+vec3 signs(vec3 v) { return mix(vec3(-1), vec3(1), greaterThanEqual(v, vec3(0))); }
+vec3 primNormal(Prim p, vec3 w) {
+  const vec3 q = toLocal(p, vec4(w, 1)), a = abs(q);
+  const float h = (1. - q.y) * .5;
+  vec3 n = q;
+  if (p.type == 1) n = a.x >= a.y && a.x >= a.z ? vec3(q.x, 0, 0) : a.y >= a.z ? vec3(0, q.y, 0) : vec3(0, 0, q.z);
+  else if (p.type == 2) n = a.y > length(q.xz) ? vec3(0, q.y, 0) : vec3(q.x, 0, q.z);
+  else if (p.type == 3) n = abs(q.y + 1.) < abs(length(q.xz) - h) ? vec3(0, -1, 0) : vec3(q.x, h * .5, q.z);
+  else if (p.type == 4) n = abs(q.y + 1.) < abs(max(a.x, a.z) - h) ? vec3(0, -1, 0) : a.x > a.z ? vec3(signs(q).x, .5, 0) : vec3(0, .5, signs(q).z);
+  else if (p.type == 5) n = signs(q);
+  if (p.op == 1) n = -n;
+  return normalize(p.r0.xyz * n.x + p.r1.xyz * n.y + p.r2.xyz * n.z);
+}
+// A primitive surface at t bounds the solid iff toggling that primitive's inside flag toggles the CSG expression.
+bool intersectGroup(int index, vec3 o, vec3 d, inout float best, inout int id) {
+  const int first = groups[index].first, n = groups[index].count;
+  bool hit = false;
+  if (n == 1) {
+    const vec2 t = interval(prims[first], o, d);
+    if (t.x < t.y) { const float s = t.x > EPS ? t.x : t.y; if (s > EPS && s < best) { best = s; id = OBJECT + first; hit = true; } }
+    return hit;
+  }
+  vec2 span[MAX_GROUP];
+  int op[MAX_GROUP];
+  for (int i = 0; i < n; ++i) { span[i] = interval(prims[first + i], o, d); op[i] = prims[first + i].op; }
+  for (int i = 0; i < n; ++i) {
+    if (span[i].x >= span[i].y) continue;
+    for (int side = 0; side < 2; ++side) {
+      const float t = span[i][side];
+      if (t <= EPS || t >= best) continue;
+      bool pos = false, neg = false, both = true;
+      for (int j = 0; j < n; ++j) {
+        if (j == i) continue;
+        const bool inside = span[j].x < t && t < span[j].y;
+        if (op[j] == 0) pos = pos || inside; else if (op[j] == 1) neg = neg || inside; else both = both && inside;
+      }
+      if (both && !neg && (op[i] == 0 ? !pos : pos)) { best = t; id = OBJECT + first + i; hit = true; }
+    }
+  }
+  return hit;
+}
+void closest(vec3 o, vec3 d, inout float t, inout int id) {
+  rayQueryEXT q;
+  rayQueryInitializeEXT(q, scene, gl_RayFlagsNoneEXT, LAND_MASK | OBJECT_MASK, o, EPS, d, t);
+  int object = 0;
+  while (rayQueryProceedEXT(q)) {
+    if (rayQueryGetIntersectionTypeEXT(q, false) != gl_RayQueryCandidateIntersectionAABBEXT) continue;
+    float s = rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT ? t : rayQueryGetIntersectionTEXT(q, true);
+    if (intersectGroup(rayQueryGetIntersectionPrimitiveIndexEXT(q, false), o, d, s, object)) rayQueryGenerateIntersectionEXT(q, s);
+  }
+  const uint type = rayQueryGetIntersectionTypeEXT(q, true);
+  if (type == gl_RayQueryCommittedIntersectionNoneEXT) return;
+  t = rayQueryGetIntersectionTEXT(q, true);
+  id = type == gl_RayQueryCommittedIntersectionTriangleEXT ? TERRAIN : object;
+}
+
+// --- atmosphere -----------------------------------------------------------------------------------------
+float cumulus(vec2 p, float fw, int octaves) {
+  const float s = .012 / f.sky.cloudScale, edge = 1. - f.sky.cover;
+  const float n = fbm2(p * s + f.time * f.sky.wind * vec2(.02, .007), lodOctaves(fw * s, octaves), f.sky.cloudDetail) * .62 + .5;
+  return smoothstep(edge, edge + f.sky.cloudSoft, n);
+}
+float shellDistance(float oy, float dy, float h) { const float R = 4000., b = R * dy; return sqrt(b * b + 2. * R * max(h - oy, 1.)) - b; }
+vec3 skyColor(vec3 o, vec3 d) {
+  const Sky s = f.sky;
+  const float up = max(d.y, 0.), mu = dot(d, f.sun), m = sat(mu);
+  vec3 c = mix(s.horizon, s.zenith, pow(up, s.gradient));
+  if (s.stars > 0.) {
+    const vec3 q = d * 170., i = floor(q), r = q - i - .5;
+    const ivec3 k = ivec3(i) * ivec3(HX, HY, HZ);
+    uint h = uint(k.x ^ k.y ^ k.z);
+    h = (h ^ h >> 15) * uint(HM); h ^= h >> 13;
+    if ((h & 255u) < 7u) c += sat(1. - dot(r, r) * 9.) * float(h >> 8 & 255u) * s.stars / 200. * sat(up * 5.);
+  }
+  c += s.sunColor * (pow(m, 7.) * .22 + pow(m, 90.) * .4) * s.glow;
+  if (s.sunSize > 0.) { const float edge = cos(radians(s.sunSize)), soft = max((1. - edge) * .12, 2e-6); c = mix(c, s.sunColor * 1.25, smoothstep(edge - soft, edge, mu)); }
+  if (s.rainbow > 0.) { const vec3 e = ((-mu - .743) * 70. - vec3(-.6, 0, .6)) * 1.7; c += exp(-e * e) * s.rainbow * .5; }
+  if (d.y <= .002) return c;
+  if (s.cirrus > 0.) {
+    const float t = shellDistance(o.y, d.y, s.cloudHeight * 2.2), k = .006 / s.cirrusScale;
+    const vec2 p = (o.xz + d.xz * t) * k + vec2(f.time * s.wind * .008, 0);
+    const float bend = noise2(p * .7), n = fbm2(p * vec2(.8, 3.2) + bend * vec2(.6, 1), lodOctaves(t * f.pixel * k * 2., 6), .58);
+    c = mix(c, mix(s.cloudLit, c, .25), smoothstep(-.15, 1., n) * s.cirrus);
+  }
+  if (s.cover > 0.) {
+    const float t = shellDistance(o.y, d.y, s.cloudHeight), fw = t * f.pixel;
+    const vec2 p = o.xz + d.xz * t;
+    const float a = cumulus(p, fw, 8);
+    if (a > 0.) {
+      const float b = cumulus(p + f.sun.xz * 9. * s.cloudScale, fw, 5), light = sat(.62 + (a - b) * .75 - a * .30);
+      c = mix(c, mix(s.cloudDark, s.cloudLit, light) + s.sunColor * pow(m, 12.) * (1. - a) * .6 * s.glow, a * .96);
+    }
+  }
+  return c;
+}
+float hazeAmount(float oy, float dy, float t) {
+  const float H = f.sky.hazeHeight, base = f.wat.enabled != 0 ? f.wat.level : f.groundLevel, x = clamp(dy * t / H, -30., 60.);
+  return 1. - exp(-exp(-max(oy - base, 0.) / H) * f.sky.haze * .01 * t * (abs(x) < 1e-3 ? 1. : (1. - exp(-x)) / x));
+}
+
+// --- shading --------------------------------------------------------------------------------------------
+struct Surface { vec3 color, n; float ambient, diffuse, specular, shininess, reflect_, transmit, ior, metal; };
+void bumpNormal(inout vec3 n, vec3 g, float amount) { n = normalize(n - (g - n * dot(g, n)) * amount); }
+void terrainSurface(vec3 p, vec3 n0, float fw, inout Surface s) {
+  const Terrain t = f.ter;
+  vec3 n = n0;
+  if (t.bump > 0.) bumpNormal(n, bump3(p * .8, lodOctaves(fw * .8, 6)), t.bump);
+  const float ref = f.wat.enabled != 0 ? f.wat.level : f.groundLevel, jitter = fbm3(p * .21, lodOctaves(fw * .21, 5), .55, false);
+  const float alt = (p.y - ref) / max(t.height, 1.) + jitter * .07, flatness = n0.y * .6 + n.y * .4 + jitter * .05;
+  vec3 c = mix(t.rock, t.rock2, smoothstep(-.25, .35, noise2(vec2(p.y * t.strata + jitter * 1.2, jitter * .4 + 3.7))));
+  c = mix(c, t.grass, smoothstep(t.slope - .08, t.slope + .06, flatness) * (1. - smoothstep(t.grassLine - .08, t.grassLine + .08, alt)));
+  c = mix(c, t.sand, smoothstep(.55, .75, flatness) * (1. - smoothstep(t.sandLine - .02, t.sandLine + .03, alt)));
+  c = mix(c, t.snow, smoothstep(.42, .60, flatness) * smoothstep(t.snowLine - .06, t.snowLine + .06, alt));
+  s.color = c * (1. + fbm3(p * 2.7, lodOctaves(fw * 2.7, 5), .6, false) * .45 * t.grain);
+  s.n = n;
+}
+void materialSurface(Material m, vec3 q, float fw, inout Surface s) {
+  q *= m.scale;
+  const float lod = fw * m.scale;
+  float v = 0.;
+  if (m.pattern == 6) {
+    const vec3 i = floor(q + .003);
+    v = mix(fract((i.x + i.y + i.z) * .5) > .25 ? 1. : 0., .5, smoothstep(.4, 1.2, lod));
+  } else if (m.pattern != 0) {
+    const float a = fbm3(q, lodOctaves(lod, m.octaves), .5, m.pattern == 2 || m.pattern == 4 || m.pattern == 7);
+    if (m.pattern == 1) v = .5 + a * .75 * m.turb;
+    else if (m.pattern == 2) { v = .5 + .5 * sin(6.2831853 * (q.x * .35 + q.y * .2 + a * .45 * m.turb)); v = v * v * v; }
+    else if (m.pattern == 3) { const float g = fract(length(q.xz) * 1.6 + a * .5 * m.turb); v = mix(g * (1. - smoothstep(.82, 1., g)), .4, smoothstep(.3, 1., lod)); }
+    else if (m.pattern == 4) v = a * 1.1 * max(m.turb, .1);
+    else if (m.pattern == 5) v = .5 + noise2(vec2(q.y * 2.4 + a * .6 * m.turb, a * .3)) * .8;
+    else v = sat(1. - a * 1.6);
+  }
+  v = sat((v - .5) * m.contrast + .5);
+  s.color = mix(mix(m.a, m.b, sat(v * 2.)), m.c, sat(v * 2. - 1.));
+  if (m.bump > 0.) bumpNormal(s.n, bump3(q * 2., lodOctaves(lod * 2., 5)), m.bump * .5);
+  s.ambient = m.ambient; s.diffuse = m.diffuse; s.specular = m.specular; s.shininess = m.shininess;
+  s.reflect_ = m.reflect_; s.transmit = m.transmit; s.ior = m.ior; s.metal = m.metal;
+}
+vec3 waterNormal(vec3 p, float fw) {
+  const float persist[5] = {1., .8, .62, .45, .3};
+  const float k = .55 / f.wat.rippleScale, oct = lodOctaves(fw * k * 2., 5);
+  vec2 x = p.xz * k, g = vec2(0);
+  for (int i = 0; i < 5 && float(i) < oct; ++i) {
+    const float drift = f.time * (.35 + .12 * float(i)) * ((i & 1) != 0 ? -1. : 1.);
+    const vec2 r = noise2d(x + drift * vec2(1, .6)).yz * sat(oct - float(i)) * persist[i];
+    g += (i & 1) != 0 ? r.yx : r;
+    x = x.yx * 1.93 + vec2(3.1, 7.7);
+  }
+  return normalize(vec3(-g.x * f.wat.ripple, 1, -g.y * f.wat.ripple));
+}
+vec3 shadow(vec3 p, vec3 n) {
+  if (f.sun.y < -.02) return vec3(0);
+  const float bias = .02 + (f.ter.enabled != 0 ? f.ter.size / float(f.grid) * .35 : 0.);
+  vec3 light = vec3(1);
+  rayQueryEXT q;
+  rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, LAND_MASK | OBJECT_MASK, p + n * bias, EPS, f.sun, FAR);
+  while (rayQueryProceedEXT(q)) {
+    if (rayQueryGetIntersectionTypeEXT(q, false) != gl_RayQueryCandidateIntersectionAABBEXT) continue;
+    float t = FAR; int id = 0;
+    if (!intersectGroup(rayQueryGetIntersectionPrimitiveIndexEXT(q, false), p + n * .02, f.sun, t, id)) continue;
+    const int m = prims[id - OBJECT].mat;
+    if (mats[m].transmit > 0.) light *= mats[m].a * mats[m].transmit; else rayQueryGenerateIntersectionEXT(q, t);
+  }
+  if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT) return vec3(0);
+  if (f.sky.cloudShadow > 0. && f.sky.cover > 0. && f.sun.y > .05)
+    light *= 1. - cumulus(p.xz + f.sun.xz * min((f.sky.cloudHeight - p.y) / f.sun.y, 2000.), .5, 3) * f.sky.cloudShadow;
+  return light;
+}
+
+struct Ray { vec3 o; float dist; vec3 d; int depth; vec3 w; };
+vec3 radiance(vec2 pixel) {
+  const vec2 uv = (pixel - .5 * vec2(f.width, f.height)) * f.pixel;
+  Ray stack[6];
+  Ray r = Ray(f.eye, 0., normalize(f.fwd + f.right * uv.x - f.up * uv.y), f.depth, vec3(1));
+  vec3 acc = vec3(0);
+  int top = 0;
+  for (int guard = 0; guard < 48; ++guard) {
+    const bool under = f.wat.enabled != 0 && r.o.y + r.d.y * 1e-3 < f.wat.level;
+    float t = under ? 4. / f.wat.density : FAR;  // murk hides everything beyond this
+    int id = SKY;
+    const float dy = nz(r.d.y, 1e-7);
+    if (f.wat.enabled != 0) { const float s = (f.wat.level - r.o.y) / dy; if (s > EPS && s < t) { t = s; id = WATER; } }
+    if (f.groundMat >= -1) { const float s = (f.groundLevel - r.o.y) / dy; if (s > EPS && s < t) { t = s; id = GROUND; } }
+    closest(r.o, r.d, t, id);
+    const float haze = under ? 1. - exp(-t * f.wat.density) : hazeAmount(r.o.y, r.d.y, min(t, 6000.)), clear = 1. - haze;
+    const vec3 fog = under ? f.wat.color * (.4 + .8 * max(f.sun.y, 0.)) : mix(f.sky.hazeColor, f.sky.sunColor, pow(sat(dot(r.d, f.sun)), 8.) * .45 * min(f.sky.glow, 1.5));
+    vec3 color = vec3(0);
+    bool more = false;
+    if (id == SKY) { if (!under) color = skyColor(r.o, r.d); }
+    else {
+      const vec3 p = r.o + r.d * t;
+      const float total = r.dist + t, fw = total * f.pixel;
+      Surface s = Surface(vec3(0), vec3(0, 1, 0), .85, .95, .04, 12., 0., 0., 1., 0.);
+      vec3 face = vec3(0, 1, 0);
+      if (id == TERRAIN) { const vec2 g = textureLod(gradientMap, ((p.xz / f.ter.size + .5) * float(f.grid) + .5) / float(f.grid + 1), 0.).xy; face = normalize(vec3(-g.x, 1, -g.y)); }
+      if (id == TERRAIN || (id == GROUND && f.groundMat < 0)) terrainSurface(p, face, fw, s);
+      else if (id == GROUND) materialSurface(mats[f.groundMat], p, fw, s);
+      else if (id == WATER) {
+        const Water q = f.wat;
+        s = Surface(q.color, waterNormal(p, fw), .8, .5, q.specular, 220., under ? 0. : q.reflect_, under ? 1. : q.clarity * (1. - q.reflect_), q.ior, 0.);
+      } else {
+        const Prim q = prims[id - OBJECT];
+        s.n = face = primNormal(q, p);
+        materialSurface(mats[q.mat], toLocal(q, vec4(p, 1)) / vec3(length(q.r0.xyz), length(q.r1.xyz), length(q.r2.xyz)), fw, s);
+      }
+      const bool entering = dot(r.d, face) < 0.;
+      if (!entering) { face = -face; s.n = -s.n; }
+      const float nl = max(dot(s.n, f.sun), 0.);
+      vec3 light = vec3(0);
+      if (nl > 0. && dot(face, f.sun) > 0.) light = shadow(p, face) * f.sky.sunColor;
+      const vec3 mirror = normalize(r.d - s.n * 2. * dot(r.d, s.n));
+      color = s.color * (f.sky.ambientColor * (s.ambient * (.62 + .38 * s.n.y) * f.sky.ambient * 1.6) + light * s.diffuse * nl) * sat(1. - s.reflect_ - s.transmit);
+      color += light * s.specular * pow(max(dot(mirror, f.sun), 0.), s.shininess);
+      if (r.depth > 0) {
+        Ray next;
+        next.depth = r.depth - 1;
+        const Ray parent = r;
+        if (s.transmit > 0.) {
+          const float eta = id == WATER ? (under ? s.ior : 1. / s.ior) : entering ? 1. / s.ior : s.ior;
+          const vec3 bent = refract(parent.d, s.n, eta);
+          const bool reflected = dot(bent, bent) < .5;
+          next.d = reflected ? mirror : normalize(bent);
+          next.o = p + face * (reflected ? EPS : -EPS); next.dist = total;
+          next.w = parent.w * (id == WATER ? vec3(1) : s.color) * s.transmit * clear;
+          if (max(next.w.x, max(next.w.y, next.w.z)) > .012) { r = next; more = true; }
+        }
+        if (s.reflect_ > 0.) {
+          const float below = dot(mirror, face);
+          next.d = below < .01 ? normalize(mirror + face * (.02 - below)) : mirror;
+          next.o = p + face * EPS; next.dist = total * (id >= OBJECT ? 3. : 1.5);
+          next.w = parent.w * mix(vec3(1), s.color, s.metal) * s.reflect_ * clear;
+          if (max(next.w.x, max(next.w.y, next.w.z)) > .012) { if (more && top < 6) stack[top++] = r; r = next; more = true; }
+        }
+        acc += parent.w * (color * clear + fog * haze);
+        if (more) continue;
+        if (top == 0) break;
+        r = stack[--top];
+        continue;
+      }
+    }
+    acc += r.w * (color * clear + fog * haze);
+    if (top == 0) break;
+    r = stack[--top];
+  }
+  return clamp(acc, 0., 1.);
+}
+vec2 jitter(int i) { return fract(.5 + float(i) * vec2(.7548776662, .5698402910)); }
+
+void main() {
+#if MODE == 1
+  if (gl_GlobalInvocationID.x >= count) return;
+  const uint q = list[gl_GlobalInvocationID.x];
+  const ivec2 p = ivec2(q & 0xffffu, q >> 16);
+  vec3 c = unpackRgb(imageLoad(image, p).r);
+  for (int i = 1; i <= f.aa; ++i) c += radiance(vec2(p) + jitter(i));
+  imageStore(image, p, uvec4(packRgb(c / float(f.aa + 1))));
+#else
+  const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (p.x >= f.width || p.y >= f.height) return;
+  vec3 c = radiance(vec2(p) + vec2(f.jx, f.jy));
+#if MODE == 2
+  if (f.sample_ > 0) c += imageLoad(accum, p).rgb;
+  imageStore(accum, p, vec4(c, 1));
+  c /= float(f.sample_ + 1);
+#endif
+  imageStore(image, p, uvec4(packRgb(c)));
+#endif
+}

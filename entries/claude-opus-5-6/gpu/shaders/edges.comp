@@ -1,0 +1,19 @@
+#version 460
+// Adaptive AA: compact high-contrast pixels into a list and write its indirect dispatch.
+#extension GL_KHR_shader_subgroup_ballot : require
+#include "common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 8, r32ui) uniform readonly uimage2D image;
+layout(set = 0, binding = 10, scalar) buffer EdgeB { uint groupsX, groupsY, groupsZ, count, list[]; };
+ivec3 channels(ivec2 p) { const uint c = imageLoad(image, clamp(p, ivec2(0), ivec2(f.width, f.height) - 1)).r; return ivec3(c & 2047u, c >> 11 & 2047u, 2u * (c >> 22)); }
+void main() {
+  const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  const ivec3 c = channels(p), d = max(max(abs(c - channels(p + ivec2(1, 0))), abs(c - channels(p - ivec2(1, 0)))), max(abs(c - channels(p + ivec2(0, 1))), abs(c - channels(p - ivec2(0, 1)))));
+  const bool edge = max(d.x, max(d.y, d.z)) > 180 && p.x < f.width && p.y < f.height;
+  const uvec4 votes = subgroupBallot(edge);
+  const uint n = subgroupBallotBitCount(votes);
+  uint base = 0u;
+  if (n > 0u && subgroupElect()) { base = atomicAdd(count, n); atomicMax(groupsX, (base + n + 63u) / 64u); }
+  base = subgroupBroadcastFirst(base);
+  if (edge) list[base + subgroupBallotExclusiveBitCount(votes)] = uint(p.y) << 16 | uint(p.x);
+}

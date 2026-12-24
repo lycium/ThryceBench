@@ -1,0 +1,48 @@
+#version 460
+// Terrain synthesis. pass 0: heights + BLAS vertices, pass 1: gradient map.
+#include "common.glsl"
+#include "noise.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 4, scalar) buffer HeightB { float height[]; };
+layout(set = 0, binding = 5, scalar) writeonly buffer VertexB { vec3 vertex[]; };
+layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D gradient;
+layout(push_constant) uniform Push { int pass_; };
+
+float terrainHeight(Terrain t, vec2 p) {
+  vec2 q = p * t.freq + fract(float(t.seed) * vec2(.618034, .7548777)) * 512.;
+  if (t.warp > 0.) q += t.warp * vec2(fbm2(q + vec2(5.2, 1.3), 3., .5), fbm2(q + vec2(9.7, 8.3), 3., .5));
+  float r = 0., weight = 1., amp = 1., norm = 0.;
+  for (int i = 0; i < t.octaves; ++i) {
+    const float n = noise2(q);
+    if (t.type == 0) { r += n * amp * .5; norm += amp * .5; }
+    else if (t.type == 1) { float s = t.offset - abs(n); s = s * s * weight; weight = sat(s * 2.); r += s * amp; norm += amp; }
+    else if (t.type == 2) { const float s = (n + t.offset) * amp; r += weight * s; weight = min(weight * s * 2., 1.); norm += amp * .8; }
+    else if (t.type == 3) { r = i > 0 ? r + (n + t.offset) * amp * r : n + t.offset; norm = 3.2; }
+    else { r += (i < 2 ? 1. - abs(n) : abs(n) * .5) * amp; norm += amp; }
+    amp *= t.gain;
+    q = vec2(.8 * q.x - .6 * q.y, .6 * q.x + .8 * q.y) * t.lacunarity + vec2(31.7, 12.9);
+  }
+  r /= norm;
+  if (t.type == 0) r += .5;
+  r = pow(max(r, 1e-4), t.sharp);
+  const float s = r * t.terraces, fl = floor(s);
+  r = mix(r, (fl + smoothstep(.55, 1., s - fl)) / t.terraces, t.terrace);
+  r *= 1. - smoothstep(1. - t.edge, 1., length(p) * 2. / t.size);
+  if (t.basin > 0.) r *= smoothstep(t.basin * .45, t.basin * 1.4, distance(p, vec2(t.basinX, t.basinZ)));
+  return t.base + t.height * r;
+}
+void main() {
+  const int n = f.grid + 1;
+  const ivec2 c = ivec2(gl_GlobalInvocationID.xy);
+  if (any(greaterThanEqual(c, ivec2(n)))) return;
+  const float cell = f.ter.size / float(f.grid);
+  if (pass_ == 0) {
+    const vec2 p = vec2(c) * cell - f.ter.size * .5;
+    const float h = terrainHeight(f.ter, p);
+    height[c.y * n + c.x] = h;
+    vertex[c.y * n + c.x] = vec3(p.x, h, p.y);
+  } else {
+    const ivec2 a = max(c - 1, ivec2(0)), b = min(c + 1, ivec2(f.grid));
+    imageStore(gradient, c, vec4(height[c.y * n + b.x] - height[c.y * n + a.x], height[b.y * n + c.x] - height[a.y * n + c.x], 0, 0) / (vec2(b - a) * cell).xyxy);
+  }
+}
