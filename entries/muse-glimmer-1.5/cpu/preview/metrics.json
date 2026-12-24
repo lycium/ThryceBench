@@ -1,0 +1,54 @@
+{
+  "entry": "muse-glimmer-1.5",
+  "target": "cpu",
+  "date": "2026-12-24",
+  "hardware": "13th Gen Intel(R) Core(TM) i7-13700KF (24T)",
+  "loc": 1408,
+  "files": 15,
+  "warnings": 0,
+  "validation_errors": null,
+  "bench_720p_ms": 669.12,
+  "bench_4k_ms": 5489.23,
+  "thumbnails": {
+    "0": {
+      "path": "preview/thumb_0.png",
+      "size_kb": 143.7
+    },
+    "1": {
+      "path": "preview/thumb_1.png",
+      "size_kb": 124.0
+    },
+    "2": {
+      "path": "preview/thumb_2.png",
+      "size_kb": 90.7
+    },
+    "3": {
+      "path": "preview/thumb_3.png",
+      "size_kb": 115.3
+    },
+    "4": {
+      "path": "preview/thumb_4.png",
+      "size_kb": 99.8
+    },
+    "5": {
+      "path": "preview/thumb_5.png",
+      "size_kb": 102.7
+    },
+    "6": {
+      "path": "preview/thumb_6.png",
+      "size_kb": 88.0
+    },
+    "7": {
+      "path": "preview/thumb_7.png",
+      "size_kb": 116.5
+    }
+  },
+  "video": {
+    "created": true,
+    "path": "preview/preview_720p24.mp4",
+    "frames": 120,
+    "fps": 24,
+    "render_s": 170.97,
+    "detail": "libx264rgb crf=14.9 preset=veryslow rgb24 (120f @ 24fps, 49.59 MB / 47.29 MiB, PSNR 43.58 dB)"
+  }
+}
