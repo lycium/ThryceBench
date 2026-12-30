@@ -1,0 +1,54 @@
+{
+  "entry": "deepseek-4.1-flash-1214",
+  "target": "cpu",
+  "date": "2026-12-30",
+  "hardware": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S (32T)",
+  "loc": 3588,
+  "files": 15,
+  "warnings": 0,
+  "validation_errors": null,
+  "bench_720p_ms": 37.91,
+  "bench_4k_ms": 302.86,
+  "thumbnails": {
+    "0": {
+      "path": "preview/thumb_0.png",
+      "size_kb": 221.0
+    },
+    "1": {
+      "path": "preview/thumb_1.png",
+      "size_kb": 227.4
+    },
+    "2": {
+      "path": "preview/thumb_2.png",
+      "size_kb": 220.0
+    },
+    "3": {
+      "path": "preview/thumb_3.png",
+      "size_kb": 224.7
+    },
+    "4": {
+      "path": "preview/thumb_4.png",
+      "size_kb": 219.5
+    },
+    "5": {
+      "path": "preview/thumb_5.png",
+      "size_kb": 250.8
+    },
+    "6": {
+      "path": "preview/thumb_6.png",
+      "size_kb": 160.3
+    },
+    "7": {
+      "path": "preview/thumb_7.png",
+      "size_kb": 178.3
+    }
+  },
+  "video": {
+    "created": true,
+    "path": "preview/preview_720p24.mp4",
+    "frames": 120,
+    "fps": 24,
+    "render_s": 11.85,
+    "detail": "libx264rgb crf=12.98 preset=veryslow rgb24 (120f @ 24fps, 49.61 MB / 47.31 MiB, PSNR 47.17 dB)"
+  }
+}
